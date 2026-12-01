@@ -16,7 +16,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        node: [20, 22, 24]
+        # vitest 5 と vite 8 が Node 22.12 以上を要求する
+        node: ['22.12', 24]
     steps:
       # サードパーティ／外部 action はタグではなく commit SHA で固定する。
       # タグは上書きできるため、固定しないと成果物に任意コードを混ぜられる。
