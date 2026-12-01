@@ -7,12 +7,14 @@ import {
   TOP_ACCOUNT_OPTIONS,
   decodeState,
   encodeState,
+  normalizeView,
   type AppState,
 } from './state';
 import { colorFor } from './palette';
 import { detectLang, t, type Lang, type MessageKey } from './i18n';
-import { clearToken, isRemembered, loadToken, saveToken } from './token';
+import { clearToken, isRemembered, isSendableToken, loadToken, saveToken } from './token';
 import { cacheClear, cachePurgeOld } from './cache';
+import { readLocal, writeLocal } from './storage';
 import type {
   ChartStyle,
   Granularity,
@@ -48,7 +50,14 @@ const $ = <T extends HTMLElement>(id: string): T => {
   return el as T;
 };
 
-let lang: Lang = (localStorage.getItem('octivity:lang') as Lang | null) ?? detectLang();
+// 保存されている値が壊れていても既定へ落とす。
+// 検証せずに Lang として扱うと、辞書引きが undefined になり t() が落ちる。
+function storedLang(): Lang {
+  const saved = readLocal('octivity:lang');
+  return saved === 'ja' || saved === 'en' ? saved : detectLang();
+}
+
+let lang: Lang = storedLang();
 let state: AppState = decodeState(location.search);
 let entries: RepoEntry[] = [];
 const client = new GitHubClient(loadToken());
@@ -59,8 +68,13 @@ let inflight: AbortController | null = null;
 
 type ThemePref = 'auto' | 'light' | 'dark';
 
+function storedTheme(): ThemePref {
+  const saved = readLocal('octivity:theme');
+  return saved === 'light' || saved === 'dark' || saved === 'auto' ? saved : 'auto';
+}
+
 function applyTheme(): void {
-  const pref = (localStorage.getItem('octivity:theme') as ThemePref | null) ?? 'auto';
+  const pref = storedTheme();
   const dark =
     pref === 'dark' ||
     (pref === 'auto' && window.matchMedia('(prefers-color-scheme: dark)').matches);
@@ -70,9 +84,8 @@ function applyTheme(): void {
 
 function cycleTheme(): void {
   const order: ThemePref[] = ['auto', 'light', 'dark'];
-  const pref = (localStorage.getItem('octivity:theme') as ThemePref | null) ?? 'auto';
-  const next = order[(order.indexOf(pref) + 1) % order.length]!;
-  localStorage.setItem('octivity:theme', next);
+  const next = order[(order.indexOf(storedTheme()) + 1) % order.length]!;
+  writeLocal('octivity:theme', next);
   applyTheme();
   render();
 }
@@ -144,12 +157,16 @@ function syncEntries(): void {
   );
 }
 
-async function loadAll(): Promise<void> {
-  inflight?.abort();
+async function loadAll(only?: RepoEntry[]): Promise<void> {
+  // 追加・再試行のたびに全部を中断すると、進行中の 202 ポーリングが
+  // 最初からやり直しになる。中断は全消去のときだけに限る
   const controller = new AbortController();
   inflight = controller;
 
-  const pending = entries.filter((e) => e.status !== 'ready');
+  // 明示された対象だけを取りに行く。
+  // 「1 件を再試行」で無関係な失敗まで巻き込むと、
+  // 直らないリクエストが未認証の 60 回/時を削る
+  const pending = only ?? entries.filter((e) => e.status === 'loading');
   for (const e of pending) {
     e.status = 'loading';
     e.error = null;
@@ -161,6 +178,8 @@ async function loadAll(): Promise<void> {
     for (;;) {
       const entry = queue.shift();
       if (entry === undefined) return;
+      // 取得待ちの間に消されたリポジトリは、もう取りに行かない
+      if (!entries.includes(entry)) continue;
       const ref = parseRepoRef(entry.fullName);
       if (ref === null) {
         entry.status = 'error';
@@ -173,7 +192,7 @@ async function loadAll(): Promise<void> {
         if (controller.signal.aborted) return;
         entry.series = series;
         entry.status = 'ready';
-        entry.error = series.weeks.length === 0 ? t(lang, 'noData') : null;
+        entry.error = null;
       } catch (err) {
         if (controller.signal.aborted) return;
         const pendingStats = err instanceof GitHubError && err.kind === 'stats-pending';
@@ -225,7 +244,7 @@ function renderChips(): void {
         entry.status = 'loading';
         entry.error = null;
         render();
-        void loadAll();
+        void loadAll([entry]);
       });
       li.append(retry);
     }
@@ -257,18 +276,30 @@ function renderProblems(): void {
   const box = $('form-error');
   const waiting = entries.filter((e) => e.status === 'pending');
   const failed = entries.filter((e) => e.status === 'error');
+  // 取得は成功したが描けるものが無いリポジトリ。
+  // チップは正常に見えるのに描画だけ空になるので、理由を言う
+  const empty = entries.filter(
+    (e) => e.status === 'ready' && e.series !== null && e.series.weeks.length === 0,
+  );
   const rl = client.rateLimit;
   // 残量が少ないことはフッターにも出ているが、狭い画面では視界に入らない
   const lowRate = rl !== null && !client.hasToken && rl.remaining <= 10;
 
   box.innerHTML = '';
-  box.hidden = waiting.length === 0 && failed.length === 0 && !lowRate;
+  box.hidden = waiting.length === 0 && failed.length === 0 && empty.length === 0 && !lowRate;
   if (box.hidden) return;
 
   if (waiting.length > 0) {
     const line = document.createElement('p');
     line.className = 'problem';
     line.textContent = t(lang, 'errorPending', { n: waiting.length });
+    box.append(line);
+  }
+
+  if (empty.length > 0) {
+    const line = document.createElement('p');
+    line.className = 'problem';
+    line.textContent = t(lang, 'errorNoData', { names: empty.map((e) => e.fullName).join('、') });
     box.append(line);
   }
 
@@ -298,16 +329,28 @@ function renderProblems(): void {
     retry.type = 'button';
     retry.className = 'link';
     retry.textContent = t(lang, 'retryAll', { n: stuck });
+    const targets = [...waiting, ...failed];
     retry.addEventListener('click', () => {
-      for (const e of [...waiting, ...failed]) {
+      for (const e of targets) {
         e.status = 'loading';
         e.error = null;
       }
       render();
-      void loadAll();
+      void loadAll(targets);
     });
     box.append(retry);
   }
+}
+
+/** 現在の指標で実際に描けるリポジトリ。グラフと CSV で同じものを使う */
+function chartSources(): (RepoEntry & { series: RepoSeries })[] {
+  const ready = entries.filter(
+    (e): e is RepoEntry & { series: RepoSeries } =>
+      e.status === 'ready' && e.series !== null && e.series.weeks.length > 0,
+  );
+  // 行数系の指標では、GitHub が行数統計を返さないリポジトリを描かない。
+  // 0 の直線を引くと「変更が無かった」という誤った読みを招くため。
+  return isLineMetric(state.view.metric) ? ready.filter((e) => e.series.hasLineStats) : ready;
 }
 
 function renderChart(): void {
@@ -315,12 +358,8 @@ function renderChart(): void {
     (e): e is RepoEntry & { series: RepoSeries } =>
       e.status === 'ready' && e.series !== null && e.series.weeks.length > 0,
   );
-
-  // 行数系の指標では、GitHub が行数統計を返さないリポジトリを描かない。
-  // 0 の直線を引くと「変更が無かった」という誤った読みを招くため。
-  const needsLines = isLineMetric(state.view.metric);
-  const usable = needsLines ? ready.filter((e) => e.series.hasLineStats) : ready;
-  const dropped = needsLines ? ready.filter((e) => !e.series.hasLineStats) : [];
+  const usable = chartSources();
+  const dropped = ready.filter((e) => !usable.includes(e));
 
   const note = $('metric-note');
   if (dropped.length === 0 && state.view.chartStyle === 'stacked') {
@@ -369,6 +408,19 @@ function renderChart(): void {
     ...s,
     colorIndex: colorIndexes[i] ?? i,
   }));
+
+  // 対数軸では 0 以下が描かれない。黙って消えると
+  // 「その期間は活動が無かった」と読まれてしまうので、点数を出す
+  const hidden = state.view.logScale
+    ? series.reduce(
+        (n, s) => n + s.points.filter((p) => p.y !== null && p.y <= 0).length,
+        0,
+      )
+    : 0;
+  if (hidden > 0) {
+    note.hidden = false;
+    note.textContent = t(lang, 'logScaleDropped', { n: hidden });
+  }
 
   chart.update(series, state.view, lang);
   $<HTMLCanvasElement>('chart').setAttribute(
@@ -666,13 +718,10 @@ function bindPicker(): void {
 }
 
 function exportCsv(): void {
-  const ready = entries.filter(
-    (e): e is RepoEntry & { series: RepoSeries } => e.status === 'ready' && e.series !== null,
-  );
-  const series = buildSeries(
-    ready.map((e) => e.series),
-    state.view,
-  );
+  // グラフと同じ絞り込みを通す。
+  // ここを揃えないと、グラフでは理由付きで除外したリポジトリが
+  // CSV にだけ 0 として現れ、「変更が無かった」と読まれてしまう
+  const series = buildSeries(chartSources().map((e) => e.series), state.view);
   const rows = [['repository', 'x', 'x_label', state.view.metric].join(',')];
   for (const s of series) {
     for (const p of s.points) {
@@ -708,25 +757,17 @@ function bindControls(): void {
     const el = $<T>(id);
     el.addEventListener('change', () => {
       apply(el);
+      // 矛盾の補正は 1 箇所に集約する。
+      // 個々のハンドラに散らすと、URL 経由で入った状態が補正されない
+      state.view = normalizeView(state.view);
+      syncControls();
       pushUrl();
       render();
     });
   };
 
-  bind<HTMLSelectElement>('chart-style', (el) => {
-    state.view.chartStyle = el.value as ChartStyle;
-    syncControls();
-  });
-  bind<HTMLSelectElement>('series-by', (el) => {
-    state.view.seriesBy = el.value as SeriesBy;
-    // 人はリポジトリの年齢を持たないので、アカウント別では実日付に戻す
-    if (state.view.seriesBy === 'account') {
-      if (state.view.xMode === 'age') state.view.xMode = 'date';
-      // 「貢献者数」は 1 人ずつの線にすると常に 1 になり意味がない
-      if (state.view.metric === 'contributors') state.view.metric = 'commits';
-    }
-    syncControls();
-  });
+  bind<HTMLSelectElement>('chart-style', (el) => (state.view.chartStyle = el.value as ChartStyle));
+  bind<HTMLSelectElement>('series-by', (el) => (state.view.seriesBy = el.value as SeriesBy));
   bind<HTMLSelectElement>('top-accounts', (el) => (state.view.topAccounts = Number(el.value)));
   bind<HTMLSelectElement>('metric', (el) => (state.view.metric = el.value as Metric));
   bind<HTMLSelectElement>('granularity', (el) => (state.view.granularity = el.value as Granularity));
@@ -742,8 +783,9 @@ function syncControls(): void {
   const byAccount = state.view.seriesBy === 'account';
   $<HTMLSelectElement>('chart-style').value = state.view.chartStyle;
   $<HTMLSelectElement>('series-by').value = state.view.seriesBy;
-  // 積み上げは「合計の内訳」を見るものなので、ピーク正規化とは噛み合わない
-  $<HTMLSelectElement>('normalize').disabled = state.view.chartStyle === 'stacked';
+  // 積み上げでも share は 100% 積み上げとして成立する。
+  // 噛み合わないのは peak だけなので、そこだけ選べなくする
+  $<HTMLOptionElement>('n-peak-option').disabled = state.view.chartStyle === 'stacked';
   $<HTMLSelectElement>('top-accounts').value = String(state.view.topAccounts);
   $('top-accounts-field').hidden = !byAccount;
   $('exclude-bots-field').hidden = !byAccount;
@@ -790,12 +832,34 @@ function bindTokenDialog(): void {
     dialog.showModal();
   });
   $('token-cancel').addEventListener('click', () => dialog.close());
-  $('token-save').addEventListener('click', () => {
-    saveToken(input.value, remember.checked);
-    client.setToken(input.value.trim() === '' ? undefined : input.value);
+
+  const commit = (): void => {
+    const value = input.value.trim();
+    if (value !== '' && !isSendableToken(value)) {
+      toast(t(lang, 'tokenBadChars'));
+      return;
+    }
+    const stored = saveToken(value, remember.checked);
+    client.setToken(value === '' ? undefined : value);
     dialog.close();
+    if (value !== '' && !stored) toast(t(lang, 'tokenNotStored'));
     cacheClear();
+    // 身元が変わったので全件を取り直す。
+    // loadAll は既定で loading のものだけを拾うため、ここで明示的に戻す
+    for (const e of entries) {
+      e.status = 'loading';
+      e.error = null;
+    }
+    render();
     void loadAll();
+  };
+
+  $('token-save').addEventListener('click', commit);
+  // 入力欄で Enter を押すとフォームが暗黙に送信される。
+  // 拾わないとダイアログだけ閉じて、貼ったトークンが黙って捨てられる
+  $<HTMLFormElement>('token-form').addEventListener('submit', (e) => {
+    e.preventDefault();
+    commit();
   });
   $('token-remove').addEventListener('click', () => {
     clearToken();
@@ -837,7 +901,7 @@ function main(): void {
   $('theme-toggle').addEventListener('click', cycleTheme);
   $('lang-toggle').addEventListener('click', () => {
     lang = lang === 'ja' ? 'en' : 'ja';
-    localStorage.setItem('octivity:lang', lang);
+    writeLocal('octivity:lang', lang);
     applyI18n();
     syncControls();
     render();
@@ -861,6 +925,9 @@ function main(): void {
   });
 
   syncEntries();
+  // 補正後の状態を URL にも反映する。
+  // 放っておくと、矛盾したクエリのまま共有され続ける
+  pushUrl();
   render();
   if (entries.length > 0) void loadAll();
 }

@@ -4,41 +4,41 @@
  * 明示的に「このブラウザに保存する」を選んだときだけ localStorage に置く。
  * どちらの場合も URL には決して載せない。
  */
+import { readLocal, readSession, removeLocal, removeSession, writeLocal, writeSession } from './storage';
+
 const KEY = 'octivity:token';
 
-function safeGet(store: Storage): string | null {
-  try {
-    return store.getItem(KEY);
-  } catch {
-    return null;
-  }
-}
-
 export function loadToken(): string | undefined {
-  const value = safeGet(sessionStorage) ?? safeGet(localStorage);
+  const value = readSession(KEY) ?? readLocal(KEY);
   return value !== null && value !== '' ? value : undefined;
 }
 
 export function isRemembered(): boolean {
-  return safeGet(localStorage) !== null;
+  return readLocal(KEY) !== null;
 }
 
-export function saveToken(token: string, remember: boolean): void {
+/**
+ * 保存できたかを返す。
+ * 保存領域が使えない環境では false になり、トークンはこのタブのメモリにだけ残る。
+ * 黙って消えると利用者が気付けないので、呼び出し側で伝える。
+ */
+export function saveToken(token: string, remember: boolean): boolean {
   clearToken();
   const trimmed = token.trim();
-  if (trimmed === '') return;
-  try {
-    (remember ? localStorage : sessionStorage).setItem(KEY, trimmed);
-  } catch {
-    // 保存できなくてもメモリ上のクライアントには反映済みなので続行する
-  }
+  if (trimmed === '') return true;
+  return remember ? writeLocal(KEY, trimmed) : writeSession(KEY, trimmed);
 }
 
 export function clearToken(): void {
-  try {
-    sessionStorage.removeItem(KEY);
-    localStorage.removeItem(KEY);
-  } catch {
-    /* noop */
-  }
+  removeSession(KEY);
+  removeLocal(KEY);
+}
+
+/**
+ * HTTP ヘッダーに載せられる文字だけでできているか。
+ * 全角文字や改行が混ざったまま送ると fetch が TypeError を投げ、
+ * 「ネットワークに到達できませんでした」という的外れな表示になる。
+ */
+export function isSendableToken(token: string): boolean {
+  return /^[\x21-\x7e]+$/.test(token.trim());
 }

@@ -85,6 +85,14 @@ const DICT = {
     ja: 'このページは {host} 配下にあります。ブラウザの保存領域はパスではなくドメイン単位なので、同じドメインの他の GitHub Pages からも保存したトークンを読めます。権限は「public リポジトリの読み取り」だけに絞ってください。それなら万一漏れても、公開情報が読まれる以上のことは起きません。',
     en: 'This page is served from {host}. Browser storage is scoped to the domain, not the path, so any other GitHub Pages site on the same domain can read a stored token. Keep the token limited to read-only access to public repositories — then a leak exposes nothing beyond what is already public.',
   },
+  tokenNotStored: {
+    ja: 'このブラウザは保存領域を使えない設定です。トークンはこのタブでだけ有効で、閉じると消えます。',
+    en: 'This browser blocks site storage, so the token lives only in this tab and is lost when you close it.',
+  },
+  tokenBadChars: {
+    ja: 'トークンに使えない文字（空白・改行・全角など）が含まれています。貼り付け直してください。',
+    en: 'The token contains characters that cannot be sent (spaces, newlines, or non-ASCII). Paste it again.',
+  },
   tokenRemember: { ja: 'このブラウザに保存する', en: 'Remember in this browser' },
   tokenRememberHelp: {
     ja: 'オフならタブを閉じた時点で消えます。共用の端末ではオフのままにしてください。',
@@ -142,7 +150,15 @@ const DICT = {
     ja: 'owner/repo の形式か、GitHub の URL をそのまま貼り付けてください。設定は URL に入るので、そのまま共有できます。',
     en: 'Enter owner/repo, or paste a GitHub URL. Your settings live in the URL, so you can share the result as-is.',
   },
-  noData: { ja: 'このリポジトリには集計できるコミットがありません', en: 'No commit statistics available for this repository' },
+  noData: { ja: '集計できるコミットがありません', en: 'No commit statistics' },
+  errorNoData: {
+    ja: '{names}: 集計できるコミットがありません（空のリポジトリか、GitHub がまだ統計を持っていません）。',
+    en: '{names}: no commits to chart (an empty repository, or GitHub has no statistics for it).',
+  },
+  logScaleDropped: {
+    ja: '対数軸では 0 以下を描けないため、{n} 点が省かれています。削除が追加を上回った期間はここに出ません。',
+    en: 'A log scale cannot show values at or below zero, so {n} points are omitted — periods where deletions exceeded additions are missing.',
+  },
   truncatedNote: {
     ja: '※ の付いたリポジトリは貢献者が多く、GitHub が返す上位ぶんだけの集計です。合計は下限とみてください。',
     en: 'Repositories marked * have many contributors; GitHub returns only the top ones, so their totals are a lower bound.',

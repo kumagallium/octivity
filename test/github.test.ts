@@ -208,3 +208,35 @@ describe('isRepoSeries', () => {
     }
   });
 });
+
+describe('parseRepoRef の安全性', () => {
+  it('パスとして解決される名前を弾く', () => {
+    // /repos/a/../stats/... は URL 正規化で別のパスになり、
+    // 意図しない先へトークン付きの GET が飛ぶ
+    for (const input of ['a/..', '../b', 'a/.', './b', 'a/../..']) {
+      expect(parseRepoRef(input), input).toBeNull();
+    }
+  });
+
+  it('スキームの無い GitHub URL を誤解釈しない', () => {
+    expect(parseRepoRef('github.com/vitejs/vite')).toEqual({ owner: 'vitejs', name: 'vite' });
+    expect(parseRepoRef('www.github.com/vitejs/vite')).toEqual({ owner: 'vitejs', name: 'vite' });
+  });
+
+  it('クエリやフラグメント付きの URL を取りこぼさない', () => {
+    for (const input of [
+      'https://github.com/vitejs/vite?tab=readme',
+      'https://github.com/vitejs/vite#install',
+      'https://github.com/vitejs/vite/issues?q=is%3Aopen',
+    ]) {
+      expect(parseRepoRef(input), input).toEqual({ owner: 'vitejs', name: 'vite' });
+    }
+  });
+
+  it('末尾スラッシュ付きの .git を取り切る', () => {
+    expect(parseRepoRef('https://github.com/vitejs/vite.git/')).toEqual({
+      owner: 'vitejs',
+      name: 'vite',
+    });
+  });
+});

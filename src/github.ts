@@ -44,16 +44,29 @@ export class GitHubError extends Error {
 
 /** "owner/repo" や GitHub の URL を RepoRef に正規化する */
 export function parseRepoRef(input: string): RepoRef | null {
-  const trimmed = input.trim().replace(/\.git$/, '').replace(/\/+$/, '');
-  if (trimmed === '') return null;
-  const withoutHost = trimmed
-    .replace(/^https?:\/\/(www\.)?github\.com\//i, '')
-    .replace(/^git@github\.com:/i, '');
+  const withoutHost = input
+    .trim()
+    // クエリとフラグメントを落とす。GitHub の画面から貼ると ?tab=... が付く
+    .split(/[?#]/)[0]!
+    // スキームの有無にかかわらずホストを剥がす。
+    // 剥がさないと github.com/foo/bar が owner="github.com" として通ってしまう
+    .replace(/^https?:\/\//i, '')
+    .replace(/^(www\.)?github\.com\//i, '')
+    .replace(/^git@github\.com:/i, '')
+    .replace(/\/+$/, '')
+    .replace(/\.git$/, '');
+  if (withoutHost === '') return null;
+
   const parts = withoutHost.split('/').filter((p) => p !== '');
   if (parts.length < 2) return null;
   const [owner, name] = parts;
   const valid = /^[A-Za-z0-9._-]+$/;
-  if (!owner || !name || !valid.test(owner) || !valid.test(name)) return null;
+  if (owner === undefined || name === undefined) return null;
+  if (!valid.test(owner) || !valid.test(name)) return null;
+  // "." と ".." はパスとして解決されてしまう。
+  // /repos/a/../stats/... は URL 正規化で別のパスになり、
+  // 意図しない先へトークン付きの GET が飛ぶ
+  if (/^\.+$/.test(owner) || /^\.+$/.test(name)) return null;
   return { owner, name };
 }
 
@@ -121,6 +134,12 @@ export class GitHubClient {
 
   setToken(token: string | undefined): void {
     this.#token = token && token.trim() !== '' ? token.trim() : undefined;
+    // 残量は「誰として数えられているか」に紐づく。
+    // 身元が変わったのに古い残量を持ち越すと、下の先読みガードが
+    // 新しいトークンで 1 件も送らないまま止める。
+    // 「上限に達しました。トークンを設定してください」の直後に
+    // トークンを入れても同じエラーが出る、という状態になる。
+    this.rateLimit = null;
   }
 
   get hasToken(): boolean {
@@ -137,11 +156,20 @@ export class GitHubClient {
   }
 
   #readRateLimit(res: Response): void {
-    const limit = Number(res.headers.get('x-ratelimit-limit'));
-    const remaining = Number(res.headers.get('x-ratelimit-remaining'));
-    const reset = Number(res.headers.get('x-ratelimit-reset'));
+    const raw = {
+      limit: res.headers.get('x-ratelimit-limit'),
+      remaining: res.headers.get('x-ratelimit-remaining'),
+      reset: res.headers.get('x-ratelimit-reset'),
+    };
+    // ヘッダーが無い応答（ゲートウェイ由来の 5xx など）で上書きしない。
+    // Number(null) は 0 なので、存在確認を省くと正しい残量が 0/0 に化け、
+    // 以降の 403 が誤ってレート制限と判定される。
+    if (raw.limit === null || raw.remaining === null) return;
+    const limit = Number(raw.limit);
+    const remaining = Number(raw.remaining);
+    const reset = Number(raw.reset);
     if (!Number.isFinite(limit) || !Number.isFinite(remaining)) return;
-    this.rateLimit = { limit, remaining, reset: reset * 1000 };
+    this.rateLimit = { limit, remaining, reset: Number.isFinite(reset) ? reset * 1000 : 0 };
     this.onRateLimit?.(this.rateLimit);
   }
 

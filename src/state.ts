@@ -42,6 +42,29 @@ function pick<T extends string>(value: string | null, allowed: T[], fallback: T)
   return value !== null && (allowed as string[]).includes(value) ? (value as T) : fallback;
 }
 
+/**
+ * 設定どうしの矛盾を正す。
+ *
+ * 操作ハンドラの中だけで弾くと、URL 直打ちや共有リンクで作った組み合わせが
+ * そのまま通る。入口（decodeState）と変更時の両方でここを通すことで、
+ * 「到達できないはずの状態」が実際には描画されてしまうのを防ぐ。
+ */
+export function normalizeView(v: ViewOptions): ViewOptions {
+  const out = { ...v };
+  if (out.seriesBy === 'account') {
+    // 人はリポジトリの年齢を持たない。
+    // 放置すると「先頭リポジトリの作成日」が全員の原点になり、
+    // リポジトリの並び順で x が変わる
+    if (out.xMode === 'age') out.xMode = 'date';
+    // 1 系列 = 1 人なので、貢献者数は常に 0 か 1 になり読む意味がない
+    if (out.metric === 'contributors') out.metric = 'commits';
+  }
+  // 各系列を自分のピークで 100 に揃えてから積み上げても、合計が意味を成さない。
+  // share（100% 積み上げ）は成立するので、そちらは残す
+  if (out.chartStyle === 'stacked' && out.normalize === 'peak') out.normalize = 'none';
+  return out;
+}
+
 export function decodeState(search: string): AppState {
   const p = new URLSearchParams(search);
   const repos: string[] = [];
@@ -66,7 +89,7 @@ export function decodeState(search: string): AppState {
 
   return {
     repos,
-    view: {
+    view: normalizeView({
       metric: pick(p.get('m'), METRICS, DEFAULT_VIEW.metric),
       granularity: pick(p.get('g'), GRANULARITIES, DEFAULT_VIEW.granularity),
       xMode: pick(p.get('x'), X_MODES, DEFAULT_VIEW.xMode),
@@ -79,7 +102,7 @@ export function decodeState(search: string): AppState {
       logScale: p.get('l') === '1',
       smooth,
       topAccounts,
-    },
+    }),
   };
 }
 

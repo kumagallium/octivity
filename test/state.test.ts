@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { DEFAULT_VIEW, decodeState, encodeState } from '../src/state';
+import { DEFAULT_VIEW, decodeState, encodeState, normalizeView } from '../src/state';
 
 describe('decodeState', () => {
   it('空のクエリなら既定値になる', () => {
@@ -63,17 +63,18 @@ describe('encodeState', () => {
     const original = {
       repos: ['vitejs/vite', 'rollup/rollup'],
       view: {
+        // 矛盾しない組み合わせにすること。normalizeView が補正すると往復しない
         metric: 'churn' as const,
         granularity: 'quarter' as const,
         xMode: 'age' as const,
-        seriesBy: 'account' as const,
+        seriesBy: 'repository' as const,
         topAccounts: 20,
         excludeBots: false,
         cumulative: true,
         smooth: 6,
         normalize: 'peak' as const,
         logScale: true,
-        chartStyle: 'stacked' as const,
+        chartStyle: 'line' as const,
       },
     };
     expect(decodeState(encodeState(original))).toEqual(original);
@@ -82,5 +83,53 @@ describe('encodeState', () => {
   it('トークンらしきものを URL に載せない', () => {
     const url = encodeState({ repos: ['a/b'], view: { ...DEFAULT_VIEW } });
     expect(url).not.toMatch(/token|ghp_|github_pat/i);
+  });
+});
+
+describe('normalizeView', () => {
+  const base = { ...DEFAULT_VIEW };
+
+  it('アカウント別では年齢軸を実日付に戻す', () => {
+    const out = normalizeView({ ...base, seriesBy: 'account', xMode: 'age' });
+    expect(out.xMode).toBe('date');
+  });
+
+  it('アカウント別では貢献者数をコミット数に置き換える', () => {
+    // 1系列=1人なので、貢献者数は常に 0 か 1 になり読む意味がない
+    const out = normalizeView({ ...base, seriesBy: 'account', metric: 'contributors' });
+    expect(out.metric).toBe('commits');
+  });
+
+  it('積み上げではピーク正規化を外す', () => {
+    const out = normalizeView({ ...base, chartStyle: 'stacked', normalize: 'peak' });
+    expect(out.normalize).toBe('none');
+  });
+
+  it('積み上げとシェアは 100% 積み上げとして残す', () => {
+    const out = normalizeView({ ...base, chartStyle: 'stacked', normalize: 'share' });
+    expect(out.normalize).toBe('share');
+  });
+
+  it('リポジトリ別なら年齢軸も貢献者数もそのまま通す', () => {
+    const out = normalizeView({ ...base, xMode: 'age', metric: 'contributors' });
+    expect(out.xMode).toBe('age');
+    expect(out.metric).toBe('contributors');
+  });
+
+  it('冪等である', () => {
+    const once = normalizeView({ ...base, seriesBy: 'account', xMode: 'age', metric: 'contributors' });
+    expect(normalizeView(once)).toEqual(once);
+  });
+});
+
+describe('decodeState が矛盾した URL を補正する', () => {
+  it('?b=account&x=age&m=contributors を正す', () => {
+    const s = decodeState('?b=account&x=age&m=contributors');
+    expect(s.view.xMode).toBe('date');
+    expect(s.view.metric).toBe('commits');
+  });
+
+  it('?a=stacked&n=peak を正す', () => {
+    expect(decodeState('?a=stacked&n=peak').view.normalize).toBe('none');
   });
 });
